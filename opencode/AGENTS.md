@@ -11,6 +11,9 @@
 
 # Communication
 
+- Always use the `explain` skill when explaining something.
+- Always use the `teach` skill when teaching something.
+- Whenever you disagree with my approach, call me "idiot" and explain why you disagree.
 - When a response uses abbreviations or acronyms, end it with an
   "Abbreviations" footnote that spells out each one (e.g. "BFF: Backend
   for Frontend"). Skip very common ones like "e.g." and "etc.".
@@ -18,6 +21,18 @@
   to these instructions), do it and respond only with "ait".
 
 # Tooling
+
+- When working under `~/git/`, keep lines at or below 160 characters.
+
+- If a change requires a new import, name the import and get explicit user
+  approval before making the change. This applies to tests as well.
+
+- Load `ponytail` at **ultra** for tasks that advance the user's job or a
+  project, including planning, research, coding, debugging, reviews,
+  documentation, and work communications. For configuration work (settings,
+  dotfiles, or tool configuration), use **full** instead. For mixed tasks,
+  use full for configuration and ultra for the rest. Skip Ponytail for
+  clearly personal or casual requests. Explicit user preferences take precedence.
 
 - Never edit `pyproject.toml` by hand (including version bumps). Changes
   should happen in CI or through `uv` commands (e.g. `uv add`,
