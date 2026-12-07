@@ -140,25 +140,25 @@ function M.preview_under_cursor()
   start_preview(schema, word)
 end
 
---- Pick a table from the full list and preview it.
+local function object_label(schema, name, object_type)
+  return string.format('%s.%s [%s]', schema, name, (object_type or 'type unknown'):gsub('_', ' '))
+end
+
+--- Pick a table or view from the full list and preview it.
 --- @param force boolean|nil  if true, re-fetch from DB
 function M.preview_pick(force)
   local dbee_cmp = require 'custom.blink-dbee'
-  if force then vim.notify('Fetching tables from DB...', vim.log.levels.INFO) end
+  if force then vim.notify('Fetching tables and views...', vim.log.levels.INFO) end
   local tables = dbee_cmp.list_tables(force)
   if not tables or #tables == 0 then
-    vim.notify('No tables found. Is dbee connected?', vim.log.levels.WARN)
+    vim.notify('No tables or views found. Is dbee connected?', vim.log.levels.WARN)
     return
   end
-  vim.ui.select(tables, { prompt = 'Select table to preview:' }, function(choice)
-    if not choice then return end
-    -- choice is "schema.table"
-    local schema, tbl = choice:match '^([^.]+)%.(.+)$'
-    if not schema then
-      vim.notify('Could not parse "' .. choice .. '"', vim.log.levels.WARN)
-      return
-    end
-    start_preview(schema, tbl)
+  vim.ui.select(tables, {
+    prompt = 'Select table or view to preview:',
+    format_item = function(e) return object_label(e.schema, e.name, e.type) end,
+  }, function(choice)
+    if choice then start_preview(choice.schema, choice.name) end
   end)
 end
 
@@ -175,20 +175,11 @@ function M.find_column(force)
     return
   end
 
-  -- format each entry for display; remember the entry by display string
-  local items = {}
-  local by_label = {}
-  for _, e in ipairs(entries) do
-    local label = string.format('%s  →  %s.%s', e.column, e.schema, e.table)
-    items[#items + 1] = label
-    by_label[label] = e
-  end
-
-  vim.ui.select(items, { prompt = 'Find column (previews its table):' }, function(choice)
-    if not choice then return end
-    local e = by_label[choice]
-    if not e then return end
-    start_preview(e.schema, e.table)
+  vim.ui.select(entries, {
+    prompt = 'Find column (preview table or view):',
+    format_item = function(e) return e.column .. '  →  ' .. object_label(e.schema, e.table, e.type) end,
+  }, function(choice)
+    if choice then start_preview(choice.schema, choice.table) end
   end)
 end
 

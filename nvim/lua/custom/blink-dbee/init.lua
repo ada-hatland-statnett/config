@@ -114,66 +114,51 @@ function dbee_source.clear_cache()
   os.remove(TABLES_FILE)
 end
 
--- Resolve a table or view from the snapshot first. On a miss, explicit commands
--- can load the live structure once per connection; completion stays disk-only.
+local function load_structure(conn, api)
+  local ok, structures = pcall(api.connection_get_structure, conn.id)
+  if not ok or not structures then return nil end
+  local c = conn_cache(conn.id)
+  local items, objects = {}, {}
+  for _, schema in ipairs(structures) do
+    local owner = schema.name:lower()
+    items[#items + 1] = { label = owner, kind = Kind.Module, insertText = owner, detail = 'schema' }
+    local by_name = {}
+    for _, obj in ipairs(schema.children or {}) do
+      -- Oracle can list the backing table of a materialized view under the same name.
+      if not by_name[obj.name] or (obj.type or ''):find 'view' then
+        by_name[obj.name] = { name = obj.name, schema = schema.name, type = obj.type or 'table' }
+      end
+    end
+    for _, meta in pairs(by_name) do
+      local name = meta.name:lower()
+      objects[#objects + 1] = meta
+      c.table_lookup[name] = meta
+      items[#items + 1] = {
+        label = name, insertText = name, kind = meta.type:find 'view' and Kind.Interface or Kind.Struct,
+        detail = meta.type .. ' (' .. owner .. ')', labelDetails = { description = owner },
+      }
+    end
+  end
+  for _, item in ipairs(c.structure_items or {}) do
+    if item.kind == Kind.Field then items[#items + 1] = item end
+  end
+  c.structure_items = items
+  c.live_structure_loaded = true
+  return objects
+end
+
 function dbee_source.get_schema_for_table(table_name)
   local conn, api = get_conn()
   if not conn then return nil end
-
   local c = conn_cache(conn.id)
-
-  -- Sentinel used by the explicit refresh commands: force a live (blocking)
-  -- DB fetch to rebuild the snapshot, bypassing the on-disk cache.
-  local force_live = table_name == '__force_cache__'
-
-  -- Prefer the cached snapshot (unless forcing a live refresh).
-  if not force_live and vim.tbl_isempty(c.table_lookup) then build_disk_cache_now(conn.id) end
-
-  local meta
-  if not force_live then
-    meta = c.table_lookup[table_name:lower()]
-    if meta then return meta.schema end
-  end
-
-  -- Live fetch (user-initiated refresh, or snapshot missing this table).
-  if force_live or not c.live_structure_loaded then
-    local ok, structures = pcall(api.connection_get_structure, conn.id)
-    if ok and structures then
-      local items = {}
-      for _, schema_node in ipairs(structures) do
-        local schema_name = schema_node.name
-        items[#items + 1] = { label = schema_name:lower(), kind = Kind.Module, insertText = schema_name:lower(), detail = 'schema' }
-        for _, obj in ipairs(schema_node.children or {}) do
-          local kind, detail = Kind.Struct, (obj.type or 'table')
-          local t = (obj.type or ''):lower()
-          if t:find 'view' then
-            kind = Kind.Interface
-            detail = 'view'
-          end
-          items[#items + 1] = {
-            label = obj.name:lower(),
-            kind = kind,
-            insertText = obj.name:lower(),
-            detail = detail .. ' (' .. schema_name:lower() .. ')',
-            labelDetails = { description = schema_name:lower() },
-          }
-          c.table_lookup[obj.name:lower()] = { name = obj.name, schema = schema_name, type = obj.type or 'table' }
-        end
-      end
-      for _, item in ipairs(c.structure_items or {}) do
-        if item.kind == Kind.Field then items[#items + 1] = item end
-      end
-      c.structure_items = items
-      c.live_structure_loaded = true
-    end
-  end
-
-  meta = c.table_lookup[table_name:lower()]
+  if vim.tbl_isempty(c.table_lookup) then build_disk_cache_now(conn.id) end
+  local key = table_name:lower()
+  if not c.table_lookup[key] and not c.live_structure_loaded then load_structure(conn, api) end
+  local meta = c.table_lookup[key]
   return meta and meta.schema or nil
 end
 
 --- Load the persisted table list from disk.
---- @return string[]|nil
 local function load_tables_file()
   local f = io.open(TABLES_FILE, 'r')
   if not f then return nil end
@@ -186,7 +171,6 @@ local function load_tables_file()
 end
 
 --- Save the table list to disk.
---- @param tables string[]
 local function save_tables_file(tables)
   local dir = vim.fn.fnamemodify(TABLES_FILE, ':h')
   vim.fn.mkdir(dir, 'p')
@@ -198,30 +182,35 @@ end
 
 -- Fetch the table list from the DB and save to disk.
 function dbee_source.fetch_tables()
-  local conn = get_conn()
+  local conn, api = get_conn()
   if not conn then return {} end
-
-  dbee_source.get_schema_for_table '__force_cache__'
-
-  local c = cache[conn.id]
-  if not c or not c.table_lookup then return {} end
-
-  local results = {}
-  for _, meta in pairs(c.table_lookup) do
-    results[#results + 1] = meta.schema .. '.' .. meta.name
-  end
-  table.sort(results)
+  local results = load_structure(conn, api)
+  if not results then return {} end
+  table.sort(results, function(a, b)
+    if a.schema == b.schema then return a.name < b.name end
+    return a.schema < b.schema
+  end)
   save_tables_file(results)
   return results
 end
 
--- Return a sorted list of "schema.table" strings.
+-- Refresh legacy name-only snapshots to get the object types.
 -- If `force` is true, always re-fetches from the DB.
 -- Otherwise, uses the persisted file if it exists.
 function dbee_source.list_tables(force)
   if not force then
     local from_file = load_tables_file()
-    if from_file and #from_file > 0 then return from_file end
+    if from_file and type(from_file[1]) == 'table' and from_file[1].type then return from_file end
+    if from_file and type(from_file[1]) == 'string' then
+      local fresh = dbee_source.fetch_tables()
+      if #fresh > 0 then return fresh end
+      local legacy = {}
+      for _, qualified in ipairs(from_file) do
+        local schema, name = qualified:match '^(.-)%.(.+)$'
+        if schema then legacy[#legacy + 1] = { schema = schema, name = name } end
+      end
+      return legacy
+    end
   end
 
   return dbee_source.fetch_tables()
@@ -231,7 +220,7 @@ end
 local COLUMNS_FILE = vim.fn.stdpath 'state' .. '/dbee/columns.json'
 
 --- Load the persisted column index from disk.
---- @return { column: string, schema: string, table: string }[]|nil
+--- @return { column: string, schema: string, table: string, type: string|nil }[]|nil
 local function load_columns_file()
   local f = io.open(COLUMNS_FILE, 'r')
   if not f then return nil end
@@ -244,7 +233,7 @@ local function load_columns_file()
 end
 
 --- Save the column index to disk.
---- @param entries { column: string, schema: string, table: string }[]
+--- @param entries { column: string, schema: string, table: string, type: string }[]
 local function save_columns_file(entries)
   local dir = vim.fn.fnamemodify(COLUMNS_FILE, ':h')
   vim.fn.mkdir(dir, 'p')
@@ -261,14 +250,11 @@ function dbee_source.fetch_all_columns()
   local conn, api = get_conn()
   if not conn then return {} end
 
-  -- ensure table_lookup is populated
-  dbee_source.get_schema_for_table '__force_cache__'
-
-  local c = cache[conn.id]
-  if not c or not c.table_lookup then return {} end
+  local objects = dbee_source.fetch_tables()
+  if #objects == 0 then return {} end
 
   local entries = {}
-  for _, meta in pairs(c.table_lookup) do
+  for _, meta in ipairs(objects) do
     local ok, columns = pcall(api.connection_get_columns, conn.id, {
       table = meta.name,
       schema = meta.schema,
@@ -276,7 +262,7 @@ function dbee_source.fetch_all_columns()
     })
     if ok and columns then
       for _, col in ipairs(columns) do
-        entries[#entries + 1] = { column = col.name, schema = meta.schema, table = meta.name }
+        entries[#entries + 1] = { column = col.name, schema = meta.schema, table = meta.name, type = meta.type }
       end
     end
   end
@@ -296,7 +282,12 @@ function dbee_source.list_all_columns(force)
   if not force then
     -- try persisted file
     local from_file = load_columns_file()
-    if from_file and #from_file > 0 then return from_file end
+    if from_file and from_file[1] then
+      if from_file[1].type then return from_file end
+      vim.notify 'Updating the column cache to include table and view types...'
+      local fresh = dbee_source.fetch_all_columns()
+      return #fresh > 0 and fresh or from_file
+    end
   end
 
   return dbee_source.fetch_all_columns()
@@ -313,21 +304,25 @@ local function populate_from_disk(c)
   local tables = {}
   local items = {}
 
-  -- Tables from tables.json ("schema.table") ensure tables show up even if a
-  -- table has no columns recorded.
-  for _, qualified in ipairs(table_entries) do
-    local schema, tbl = qualified:match '^(.-)%.(.+)$'
+  for _, entry in ipairs(table_entries) do
+    local schema, tbl, object_type
+    if type(entry) == 'string' then
+      schema, tbl = entry:match '^(.-)%.(.+)$'
+    else
+      schema, tbl, object_type = entry.schema, entry.name, entry.type
+    end
     if schema and tbl then
       schemas[schema:lower()] = schema
       local key = tbl:lower()
       if not tables[key] then
         tables[key] = true
-        c.table_lookup[key] = { name = tbl, schema = schema, type = 'table' }
+        object_type = object_type or 'table'
+        c.table_lookup[key] = { name = tbl, schema = schema, type = object_type }
         items[#items + 1] = {
           label = tbl:lower(),
-          kind = Kind.Struct,
+          kind = object_type:find 'view' and Kind.Interface or Kind.Struct,
           insertText = tbl:lower(),
-          detail = 'table (' .. schema:lower() .. ')',
+          detail = object_type .. ' (' .. schema:lower() .. ')',
           labelDetails = { description = schema:lower() },
         }
       end
@@ -340,12 +335,13 @@ local function populate_from_disk(c)
     if e.table and not tables[e.table:lower()] then
       local key = e.table:lower()
       tables[key] = true
-      c.table_lookup[key] = { name = e.table, schema = e.schema, type = 'table' }
+      local object_type = e.type or 'table'
+      c.table_lookup[key] = { name = e.table, schema = e.schema, type = object_type }
       items[#items + 1] = {
         label = e.table:lower(),
-        kind = Kind.Struct,
+        kind = object_type:find 'view' and Kind.Interface or Kind.Struct,
         insertText = e.table:lower(),
-        detail = 'table (' .. (e.schema or ''):lower() .. ')',
+        detail = object_type .. ' (' .. (e.schema or ''):lower() .. ')',
         labelDetails = { description = (e.schema or ''):lower() },
       }
     end

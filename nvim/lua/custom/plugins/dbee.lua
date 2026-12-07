@@ -3,7 +3,8 @@ return {
   {
     'kndndrj/nvim-dbee',
     dependencies = { 'MunifTanjim/nui.nvim' },
-    build = function() require('dbee').install() end,
+    -- The prebuilt Oracle driver reports views as tables.
+    build = function() require('dbee').install 'go' end,
     config = function()
       -- Connections are shared with sqls (see custom/db-connections.lua).
       require('dbee').setup {
@@ -126,7 +127,7 @@ return {
       {
         '<leader>T',
         function() require('custom.dbee-preview').preview_pick() end,
-        desc = 'List tables and preview',
+        desc = 'List tables and views to preview',
       },
       {
         '<leader>l',
