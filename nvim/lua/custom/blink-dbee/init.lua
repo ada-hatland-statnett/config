@@ -1,33 +1,14 @@
 -- blink.cmp source for nvim-dbee
--- Snappy table/column completion from the active dbee connection.
---
--- Design for speed:
---  * Structure (schemas/tables/views) is fetched once per connection and cached.
---  * Columns are fetched lazily, only for tables referenced in the current buffer
---    (parsed from FROM / JOIN / UPDATE / INTO clauses), and cached per table.
---  * get_completions always returns instantly from cache; any missing data is
---    fetched in the background and shows up on the next keystroke.
+-- Serve completions from a disk snapshot; only explicit refreshes query the database.
 
 local Kind = require('blink.cmp.types').CompletionItemKind
 
 --- @class blink.cmp.DbeeSource : blink.cmp.Source
 local dbee_source = {}
 
-local REF_SCAN_MAX_LINES = 4000
-local REF_SCAN_MAX_BYTES = 512 * 1024
-
--- Per-connection cache:
--- cache[conn_id] = {
---   structure_items = { <completion items for schemas/tables/views> } | nil,
---   table_lookup = { [lowercase table name] = { name=, schema=, type= } },
---   columns = { [lowercase table name] = { <completion items> } },
---   fetching = { [lowercase table name] = true },  -- in-flight guard
---   structure_fetching = bool,
--- }
+local TABLES_FILE = vim.fn.stdpath 'state' .. '/dbee/tables.json'
 local cache = {}
-local ref_scan_cache = {}
 local prefetch_timer = nil
-local referenced_tables
 -- Forward declaration: builds the completion cache from the on-disk snapshot
 -- (columns.json). Assigned near the bottom once the file paths are defined.
 -- This is intentionally the ONLY data path used while editing, because the
@@ -54,56 +35,11 @@ end
 local function conn_cache(conn_id)
   cache[conn_id] = cache[conn_id]
     or {
-      structure_items = nil,
       table_lookup = {},
-      columns = {},
-      fetching = {},
-      structure_fetching = false,
-      combined_items = {},
-      items_dirty = true,
       disk_loaded = false,
       disk_loading = false,
     }
   return cache[conn_id]
-end
-
-local function rebuild_items(c)
-  local items = {}
-  if c.structure_items then
-    for _, it in ipairs(c.structure_items) do
-      items[#items + 1] = it
-    end
-  end
-  for _, col_items in pairs(c.columns) do
-    for _, it in ipairs(col_items) do
-      items[#items + 1] = it
-    end
-  end
-  c.combined_items = items
-  c.items_dirty = false
-end
-
--- Build structure (schemas/tables/views) items and the table lookup, cached.
--- NOTE: This no longer calls the DB. It only loads the on-disk snapshot so it
--- never blocks the editor. Use <leader>L / preview commands to refresh the
--- snapshot from the live database.
-local function ensure_structure(conn, _api)
-  ensure_disk_cache(conn.id)
-end
-
--- Kept for API compatibility with preview code. Columns already come from the
--- on-disk snapshot loaded by ensure_disk_cache, so this is a no-op on the hot
--- path (never hits the blocking DB RPC).
-local function ensure_columns(_conn, _api, _tbl_key) end
-
-local function kick_prefetch(bufnr)
-  local conn = get_conn()
-  if not conn then return end
-
-  -- Load the cached snapshot from disk (background, no DB, no blocking).
-  ensure_disk_cache(conn.id)
-  -- Refresh the in-buffer table reference scan (also non-blocking / cached).
-  referenced_tables(bufnr)
 end
 
 local function schedule_prefetch(bufnr, delay_ms)
@@ -124,86 +60,29 @@ local function schedule_prefetch(bufnr, delay_ms)
     end
     vim.schedule(function()
       if vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].filetype == 'sql' then
-        kick_prefetch(bufnr)
+        local conn = get_conn()
+        if conn then ensure_disk_cache(conn.id) end
       end
     end)
   end)
 end
 
--- Parse table names referenced in the buffer (FROM / JOIN / UPDATE / INTO).
-local function parse_referenced_tables(bufnr)
-  local line_count = vim.api.nvim_buf_line_count(bufnr)
-  local to_line = math.min(line_count, REF_SCAN_MAX_LINES)
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, to_line, false)
-  local seen_bytes = 0
-  local found = {}
-
-  for _, line in ipairs(lines) do
-    seen_bytes = seen_bytes + #line
-    if seen_bytes > REF_SCAN_MAX_BYTES then break end
-    for keyword, ident in line:gmatch('([%a]+)%s+([%a_][%w_%.]*)') do
-      local k = keyword:lower()
-      if k == 'from' or k == 'join' or k == 'update' or k == 'into' then
-        local table_name = ident:match '([%a_][%w_]*)$'
-        if table_name then found[table_name:lower()] = true end
-      end
-    end
-  end
-
-  return found
-end
-
-referenced_tables = function(bufnr)
-  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
-  local state = ref_scan_cache[bufnr]
-  if not state then
-    state = { tick = -1, tables = {}, scanning = false }
-    ref_scan_cache[bufnr] = state
-  end
-
-  if state.tick == tick then return state.tables end
-  if state.scanning then return state.tables end
-
-  state.scanning = true
-  vim.schedule(function()
-    if not vim.api.nvim_buf_is_valid(bufnr) then
-      ref_scan_cache[bufnr] = nil
-      return
-    end
-    state.tables = parse_referenced_tables(bufnr)
-    state.tick = vim.api.nvim_buf_get_changedtick(bufnr)
-    state.scanning = false
-  end)
-
-  return state.tables
-end
-
 function dbee_source:get_completions(_, callback)
-  local conn, api = get_conn()
+  local conn = get_conn()
   if not conn then
     callback { is_incomplete_forward = false, is_incomplete_backward = false, items = {} }
     return
   end
 
   local c = conn_cache(conn.id)
-  local bufnr = vim.api.nvim_get_current_buf()
 
   -- Load the on-disk snapshot once (background, no DB call, never blocks).
   ensure_disk_cache(conn.id)
-  -- Keep the buffer table-reference scan warm (cached by changedtick).
-  referenced_tables(bufnr)
-
-  if c.items_dirty then rebuild_items(c) end
-
-  -- Mark incomplete only while the disk snapshot is still loading, so blink
-  -- re-queries once items are ready.
-  local ref_state = ref_scan_cache[bufnr]
-  local still_loading = c.disk_loading or (ref_state and ref_state.scanning)
 
   callback {
-    is_incomplete_forward = still_loading,
-    is_incomplete_backward = still_loading,
-    items = c.combined_items,
+    is_incomplete_forward = c.disk_loading,
+    is_incomplete_backward = c.disk_loading,
+    items = c.structure_items or {},
   }
 end
 
@@ -235,10 +114,8 @@ function dbee_source.clear_cache()
   os.remove(TABLES_FILE)
 end
 
--- Look up the schema for a table name.
--- Prefers the on-disk snapshot (no DB, no blocking). Only if the snapshot is
--- empty does it fall back to a live (blocking) fetch -- and this function is
--- only ever called from explicit, user-initiated commands, never while typing.
+-- Resolve a table or view from the snapshot first. On a miss, explicit commands
+-- can load the live structure once per connection; completion stays disk-only.
 function dbee_source.get_schema_for_table(table_name)
   local conn, api = get_conn()
   if not conn then return nil end
@@ -259,7 +136,7 @@ function dbee_source.get_schema_for_table(table_name)
   end
 
   -- Live fetch (user-initiated refresh, or snapshot missing this table).
-  if force_live or not c.structure_items then
+  if force_live or not c.live_structure_loaded then
     local ok, structures = pcall(api.connection_get_structure, conn.id)
     if ok and structures then
       local items = {}
@@ -283,15 +160,17 @@ function dbee_source.get_schema_for_table(table_name)
           c.table_lookup[obj.name:lower()] = { name = obj.name, schema = schema_name, type = obj.type or 'table' }
         end
       end
+      for _, item in ipairs(c.structure_items or {}) do
+        if item.kind == Kind.Field then items[#items + 1] = item end
+      end
       c.structure_items = items
-      c.items_dirty = true
+      c.live_structure_loaded = true
     end
   end
 
   meta = c.table_lookup[table_name:lower()]
   return meta and meta.schema or nil
 end
-local TABLES_FILE = vim.fn.stdpath 'state' .. '/dbee/tables.json'
 
 --- Load the persisted table list from disk.
 --- @return string[]|nil
@@ -319,7 +198,7 @@ end
 
 -- Fetch the table list from the DB and save to disk.
 function dbee_source.fetch_tables()
-  local conn, api = get_conn()
+  local conn = get_conn()
   if not conn then return {} end
 
   dbee_source.get_schema_for_table '__force_cache__'
@@ -388,24 +267,17 @@ function dbee_source.fetch_all_columns()
   local c = cache[conn.id]
   if not c or not c.table_lookup then return {} end
 
-  c.column_names = c.column_names or {}
-
   local entries = {}
-  for tbl_key, meta in pairs(c.table_lookup) do
+  for _, meta in pairs(c.table_lookup) do
     local ok, columns = pcall(api.connection_get_columns, conn.id, {
       table = meta.name,
       schema = meta.schema,
       materialization = meta.type,
     })
-    local names = {}
     if ok and columns then
       for _, col in ipairs(columns) do
-        names[#names + 1] = col.name
+        entries[#entries + 1] = { column = col.name, schema = meta.schema, table = meta.name }
       end
-    end
-    c.column_names[tbl_key] = names
-    for _, col in ipairs(names) do
-      entries[#entries + 1] = { column = col, schema = meta.schema, table = meta.name }
     end
   end
 
@@ -419,7 +291,7 @@ function dbee_source.fetch_all_columns()
 end
 
 -- Return the column index. If `force` is true, always re-fetch from the DB.
--- Otherwise, try the persisted file first, then in-memory cache, then fetch.
+-- Otherwise, try the persisted file first, then fetch.
 function dbee_source.list_all_columns(force)
   if not force then
     -- try persisted file
@@ -494,8 +366,6 @@ local function populate_from_disk(c)
   end
 
   c.structure_items = items
-  c.combined_items = items
-  c.items_dirty = false
   c.disk_loaded = true
 end
 

@@ -26,48 +26,14 @@ local session_calls = {}
 local function preview_key(schema, tbl) return (schema .. '.' .. tbl):lower() end
 
 --- Build the preview query string from the current `last_preview` state.
---- @param fetch_count integer  number of rows to fetch
 --- @return string
-local function build_query(fetch_count)
+local function build_query()
   local p = last_preview
   local query = 'SELECT * FROM ' .. p.schema .. '.' .. p.table
   if p.where and p.where ~= '' then query = query .. ' WHERE ' .. p.where end
   query = query .. ' ORDER BY 1'
-  query = query .. ' OFFSET ' .. p.offset .. ' ROWS FETCH NEXT ' .. fetch_count .. ' ROWS ONLY'
+  query = query .. ' OFFSET ' .. p.offset .. ' ROWS FETCH NEXT ' .. PAGE .. ' ROWS ONLY'
   return query
-end
-
--- Whether we've registered the persistent retry listener.
-local retry_listener_registered = false
--- State for the current retry-aware execution.
-local pending_retry = nil -- { call_id, schema, table }
-
---- Register a one-time listener (persistent, but guarded) that retries with
---- FETCH NEXT 1 when the preview query fails.
-local function ensure_retry_listener()
-  if retry_listener_registered then return end
-  retry_listener_registered = true
-
-  local core = require 'dbee.api.core'
-  core.register_event_listener('call_state_changed', function(data)
-    local call = data and data.call
-    if not call or not pending_retry then return end
-    if call.id ~= pending_retry.call_id then return end
-
-    if call.state == 'executing_failed' or call.state == 'retrieving_failed' then
-      pending_retry = nil
-      -- Retry with a single row to confirm the table is accessible at all.
-      vim.schedule(function()
-        if not last_preview then return end
-        local fallback_query = build_query(1)
-        vim.notify('Preview failed, retrying with 1 row...', vim.log.levels.WARN)
-        require('dbee').execute(fallback_query)
-      end)
-    elseif call.state == 'archived' or call.state == 'retrieving' then
-      -- success, clear pending
-      pending_retry = nil
-    end
-  end)
 end
 
 --- Build and run the preview query from the current `last_preview` state.
@@ -78,11 +44,11 @@ local function run_current()
   local core = require 'dbee.api.core'
   local conn = core.get_current_connection()
   if not conn then
-    require('dbee').execute(build_query(PAGE))
+    require('dbee').execute(build_query())
     return
   end
 
-  local query = build_query(PAGE)
+  local query = build_query()
   local ui = require 'dbee.api.ui'
   local call = core.connection_execute(conn.id, query)
   ui.result_set_call(call)
@@ -165,7 +131,7 @@ function M.preview_under_cursor()
   local schema = require('custom.blink-dbee').get_schema_for_table(word)
   if not schema then
     if jump_to_cte(word) then return end
-    vim.notify('Table "' .. word .. '" not found in cache and no CTE by that name. Try <leader>R to refresh.', vim.log.levels.WARN)
+    vim.notify('No table, view, or CTE named "' .. word .. '" found. Use <leader>R to clear the table cache, then retry grd.', vim.log.levels.WARN)
     return
   end
 

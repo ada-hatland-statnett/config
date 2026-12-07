@@ -110,7 +110,7 @@ return {
       {
         'grd',
         function() require('custom.dbee-preview').preview_under_cursor() end,
-        desc = 'Preview table under cursor (first 50 rows)',
+        desc = 'Preview table or view under cursor',
         ft = 'sql',
       },
       {
