@@ -53,23 +53,38 @@ local function run_current()
   local call = core.connection_execute(conn.id, query)
   ui.result_set_call(call)
   if call and not (p.where and p.where ~= '') and p.offset == 0 then
-    session_calls[preview_key(p.schema, p.table)] = call
+    session_calls[preview_key(p.schema, p.table)] = call.id
   end
-  require('dbee').open()
+  local dbee = require 'dbee'
+  if not dbee.is_open() then dbee.open() end
 end
 
 --- Re-display an already executed call for schema.table, if we have one.
 --- @return boolean  true if the cached result was shown
 local function show_cached(schema, tbl)
   local key = preview_key(schema, tbl)
-  local call = session_calls[key]
-  if not call then return false end
+  local id = session_calls[key]
+  if not id then return false end
 
-  local ok = pcall(function()
-    require('dbee.api.ui').result_set_call(call)
-    require('dbee').open()
+  local ok, shown = pcall(function()
+    local core = require 'dbee.api.core'
+    local conn = core.get_current_connection()
+    if not conn then return false end
+    -- The initial call is a snapshot from before execution. Replay the finished
+    -- call the same way dbee's call log does, including rendering its first page.
+    for _, call in ipairs(core.connection_get_calls(conn.id)) do
+      if call.id == id and (call.state == 'archived' or call.state == 'retrieving') then
+        local dbee = require 'dbee'
+        if not dbee.is_open() then dbee.open() end
+        local ui = require 'dbee.api.ui'
+        ui.result_set_call(call)
+        ui.result_page_current()
+        return true
+      end
+    end
+    return false
   end)
-  if not ok then
+  if not ok or not shown then
     session_calls[key] = nil
     return false
   end

@@ -147,9 +147,9 @@ function exec_current()
   a.token = (a.token or 0) + 1
   local my_token = a.token
 
-  local call = a.core.connection_execute(a.conn_id, stmt.sql)
-  if not call or not call.id then
-    finish_fail(stmt, 'failed to start execution')
+  local ok, call = pcall(a.core.connection_execute, a.conn_id, stmt.sql)
+  if not ok or not call or not call.id then
+    finish_fail(stmt, ok and 'failed to start execution' or tostring(call))
     return
   end
   a.current_call_id = call.id
@@ -188,9 +188,8 @@ function dispatch(call)
   end
 end
 
---- Run the entire buffer, statement by statement, stopping at the first error.
-function M.run_buffer()
-  local ok = pcall(require, 'dbee')
+local function run_statements(statements)
+  local ok, dbee = pcall(require, 'dbee')
   if not ok then
     vim.notify('dbee not available', vim.log.levels.ERROR)
     return
@@ -205,7 +204,6 @@ function M.run_buffer()
     return
   end
 
-  local statements = split_statements(vim.api.nvim_buf_get_lines(0, 0, -1, false))
   if #statements == 0 then
     vim.notify('No SQL statements found in buffer', vim.log.levels.WARN)
     return
@@ -216,7 +214,12 @@ function M.run_buffer()
     return
   end
 
-  require('dbee').open()
+  if not dbee.is_open() then dbee.open() end
+
+  if not listener_registered then
+    core.register_event_listener('call_state_changed', function(data) dispatch(data and data.call) end)
+    listener_registered = true
+  end
 
   active = {
     core = core,
@@ -229,38 +232,26 @@ function M.run_buffer()
     token = 0,
   }
 
-  if not listener_registered then
-    -- event payload is { call = CallDetails }; unwrap to the call table.
-    core.register_event_listener('call_state_changed', function(data) dispatch(data and data.call) end)
-    listener_registered = true
-  end
-
   exec_current()
+end
+
+--- Run the entire buffer, stopping at the first error.
+function M.run_buffer()
+  run_statements(split_statements(vim.api.nvim_buf_get_lines(0, 0, -1, false)))
 end
 
 --- Run the current visual selection as a single call.
 function M.run_selection()
-  local ok, dbee = pcall(require, 'dbee')
-  if not ok then
-    vim.notify('dbee not available', vim.log.levels.ERROR)
-    return
-  end
-
-  local utils = require 'dbee.utils'
-  if not require('dbee.api.core').get_current_connection() then
-    vim.notify('No active dbee connection. Open dbee and select one.', vim.log.levels.WARN)
-    return
-  end
-
-  local srow, scol, erow, ecol = utils.visual_selection()
-  local selection = vim.api.nvim_buf_get_text(0, srow, scol, erow, ecol, {})
+  local anchor, cursor = vim.fn.getpos('v'), vim.fn.getpos('.')
+  local selection = vim.fn.getregion(anchor, cursor, { type = vim.fn.mode() })
+  vim.cmd.normal { vim.keycode('<Esc>'), bang = true }
   local query = table.concat(selection, '\n')
   if vim.trim(query) == '' then
     vim.notify('Selection is empty', vim.log.levels.WARN)
     return
   end
 
-  dbee.execute(query)
+  run_statements({ { sql = query, line = math.min(anchor[2], cursor[2]) } })
 end
 
 return M

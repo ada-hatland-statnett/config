@@ -8,10 +8,23 @@ return {
     config = function()
       -- Connections are shared with sqls (see custom/db-connections.lua).
       require('dbee').setup {
+        -- dbee reuses these buffers when its layout is reopened.
+        result = { buffer_options = { bufhidden = 'hide' } },
+        drawer = { buffer_options = { bufhidden = 'hide' } },
+        call_log = { buffer_options = { bufhidden = 'hide' } },
         sources = {
           require('dbee.sources').MemorySource:new(require('custom.db-connections').get(), 'config'),
         },
       }
+
+      vim.api.nvim_create_autocmd('FileType', {
+        pattern = 'dbee',
+        callback = function(ev)
+          local opts = { buffer = ev.buf, desc = 'Close database layout' }
+          vim.keymap.set('n', '<leader>d', require('dbee').close, opts)
+          vim.keymap.set('n', 'M', require('dbee').close, opts)
+        end,
+      })
 
       local function resize_result_window(win)
         if not win or not vim.api.nvim_win_is_valid(win) then return end
