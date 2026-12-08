@@ -1,5 +1,13 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "model": "github-copilot/task-auto",
+  "providers": {
+    "github-copilot": {
+      "models": {
+        "task-auto": { "modelID": "mai-code-2-flash", "name": "Task Auto" }
+      }
+    }
+  },
   "permission": {
     // Never modify the watson workspace. Last matching rule wins, so the
     // catch-all comes first.

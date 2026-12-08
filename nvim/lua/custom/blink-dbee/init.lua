@@ -67,23 +67,169 @@ local function schedule_prefetch(bufnr, delay_ms)
   end)
 end
 
-function dbee_source:get_completions(_, callback)
+function dbee_source:get_trigger_characters() return { '.' } end
+
+local function child_of_type(node, kind)
+  if node then
+    for child in node:iter_children() do
+      if child:type() == kind then return child end
+    end
+  end
+end
+
+local function catalog_columns(c, name, schema)
+  local owners = (c.columns_by_table or {})[name]
+  if not owners then return {} end
+  if schema then return owners[schema] or {} end
+  local first = next(owners)
+  if next(owners, first) then return {} end -- ambiguous unqualified name
+  return owners[first]
+end
+
+-- Only visit FROM/JOIN sources in this query block, not relations in subqueries.
+local function each_relation(from, visit)
+  if not from then return end
+  for child in from:iter_children() do
+    if child:type() == 'relation' then visit(child) end
+    if child:type() == 'join' then each_relation(child, visit) end
+  end
+end
+
+-- Parse with a column in place: an unfinished `select o. from ...` otherwise
+-- makes the SQL parser consume FROM as the column name and lose the alias.
+local function qualified_columns(ctx, c)
+  local row, col = ctx.cursor[1], ctx.cursor[2]
+  local prefix = ctx.line:sub(1, col)
+  local dot = prefix:match('()%.([%w_$#"]*)$')
+  if not dot then return c.structure_items or {} end
+  local lines = vim.api.nvim_buf_get_lines(ctx.bufnr, 0, -1, false)
+  if lines[row] ~= ctx.line then return {} end
+  lines[row] = prefix:sub(1, dot) .. 'column_name' .. ctx.line:sub(col + 1):gsub('^[%w_$#"]*', '')
+  if lines[row]:match('^%s*[%w_$#".]+%s*$') and #lines == 1 then
+    lines[row] = 'select ' .. lines[row]
+    dot = dot + 7
+  end
+  local sql = table.concat(lines, '\n')
+  local parser = vim.treesitter.get_string_parser(sql, 'sql', { error = false })
+  if not parser then return {} end
+  local tree = parser:parse()[1]
+  local node = tree:root():named_descendant_for_range(row - 1, dot, row - 1, dot + 1)
+  local field = node:parent()
+  if not field then return {} end
+  local function identifier(n)
+    if n then return vim.treesitter.get_node_text(n, sql):gsub('^"(.*)"$', '%1'):lower() end
+  end
+  if field:type() == 'object_reference' and field:parent():type() == 'relation' then
+    local schema = identifier(field:field('schema')[1])
+    return vim.tbl_filter(function(item)
+      return (item.kind == Kind.Struct or item.kind == Kind.Interface) and item.labelDetails.description == schema
+    end, c.structure_items or {})
+  end
+  if field:type() ~= 'field' then return {} end
+  local ref = field:named_child(0)
+  if ref:type() ~= 'object_reference' then return {} end
+  local name = identifier(ref:field('name')[1])
+  local schema = identifier(ref:field('schema')[1])
+  if not name then return {} end
+
+  if schema then return catalog_columns(c, name, schema) end
+
+  local function relation_name(relation)
+    local object = relation:named_child(0)
+    local tbl = object and identifier(object:field('name')[1])
+    return identifier(relation:field('alias')[1]) or tbl
+  end
+
+  local cte_columns
+  local function columns_for(tbl, owner, scope)
+    if not tbl then return {} end
+    while scope and not owner do
+      if scope:type() == 'statement' or scope:type() == 'subquery' then
+        for child in scope:iter_children() do
+          if child:type() == 'cte' and identifier(child:named_child(0)) == tbl then return cte_columns(child) end
+        end
+      end
+      scope = scope:parent()
+    end
+    return catalog_columns(c, tbl, owner)
+  end
+
+  local function source_columns(relation)
+    local object = child_of_type(relation, 'object_reference')
+    if not object then return {} end
+    return columns_for(identifier(object:field('name')[1]), identifier(object:field('schema')[1]), relation)
+  end
+
+  -- Memoize within this parse, including a placeholder for recursive wildcards.
+  local projections = {}
+  cte_columns = function(cte)
+    local key = cte:id()
+    if projections[key] then return projections[key] end
+    local items = {}
+    projections[key] = items
+    local function add(column)
+      local text = vim.treesitter.get_node_text(column, sql)
+      local label = text:sub(1, 1) == '"' and text or text:lower()
+      items[#items + 1] = { label = label, kind = Kind.Field, insertText = label, detail = 'CTE column' }
+    end
+    local arguments = cte:field('argument')
+    if #arguments > 0 then
+      for _, column in ipairs(arguments) do add(column) end
+      return items
+    end
+
+    local body = child_of_type(cte, 'statement')
+    body = child_of_type(body, 'set_operation') or body -- UNION output names come from its first SELECT
+    local projection = child_of_type(child_of_type(body, 'select'), 'select_expression')
+    if not projection then return items end
+    for term in projection:iter_children() do
+      local column = term:field('alias')[1]
+      local value = term:field('value')[1]
+      if not column and value and value:type() == 'field' then column = value:field('name')[1] end
+      if column then
+        add(column)
+      elseif value and value:type() == 'all_fields' then
+        local qualifier = child_of_type(value, 'object_reference')
+        local target = qualifier and identifier(qualifier:field('name')[1])
+        each_relation(child_of_type(body, 'from'), function(relation)
+          if not target or target == relation_name(relation) then
+            local columns = source_columns(relation)
+            if columns ~= items then vim.list_extend(items, columns) end
+          end
+        end)
+      end
+    end
+    return items
+  end
+
+  local scope = node
+  while scope do
+    local match
+    each_relation(child_of_type(scope, 'from'), function(relation)
+      if relation_name(relation) == name then match = relation end
+    end)
+    if match then return source_columns(match) end
+    scope = scope:parent()
+  end
+  return columns_for(name, nil, node)
+end
+
+function dbee_source:get_completions(ctx, callback)
   local conn = get_conn()
   if not conn then
-    callback { is_incomplete_forward = false, is_incomplete_backward = false, items = {} }
+    callback { is_incomplete_forward = false, is_incomplete_backward = false, items = qualified_columns(ctx, {}) }
     return
   end
 
   local c = conn_cache(conn.id)
 
-  -- Load the on-disk snapshot once (background, no DB call, never blocks).
+  local function complete()
+    local items = vim.api.nvim_buf_is_valid(ctx.bufnr) and qualified_columns(ctx, c) or {}
+    callback { is_incomplete_forward = false, is_incomplete_backward = false, items = items }
+  end
+  if c.disk_loaded then return complete() end
   ensure_disk_cache(conn.id)
-
-  callback {
-    is_incomplete_forward = c.disk_loading,
-    is_incomplete_backward = c.disk_loading,
-    items = c.structure_items or {},
-  }
+  vim.schedule(complete)
 end
 
 function dbee_source.setup()
@@ -273,6 +419,7 @@ function dbee_source.fetch_all_columns()
   end)
 
   save_columns_file(entries)
+  conn_cache(conn.id).disk_loaded = false
   return entries
 end
 
@@ -314,8 +461,9 @@ local function populate_from_disk(c)
     if schema and tbl then
       schemas[schema:lower()] = schema
       local key = tbl:lower()
-      if not tables[key] then
-        tables[key] = true
+      local qualified = schema:lower() .. '.' .. key
+      if not tables[qualified] then
+        tables[qualified] = true
         object_type = object_type or 'table'
         c.table_lookup[key] = { name = tbl, schema = schema, type = object_type }
         items[#items + 1] = {
@@ -329,12 +477,14 @@ local function populate_from_disk(c)
     end
   end
 
+  local columns_by_table = {}
   -- Columns (and any tables/schemas only present in columns.json).
   for _, e in ipairs(column_entries) do
     if e.schema then schemas[e.schema:lower()] = e.schema end
-    if e.table and not tables[e.table:lower()] then
+    local qualified = e.table and (e.schema or ''):lower() .. '.' .. e.table:lower()
+    if qualified and not tables[qualified] then
       local key = e.table:lower()
-      tables[key] = true
+      tables[qualified] = true
       local object_type = e.type or 'table'
       c.table_lookup[key] = { name = e.table, schema = e.schema, type = object_type }
       items[#items + 1] = {
@@ -353,6 +503,13 @@ local function populate_from_disk(c)
         detail = 'column (' .. (e.table or ''):lower() .. ')',
         labelDetails = { description = (e.table or ''):lower() },
       }
+      if e.table and e.schema then
+        local tbl, owner = e.table:lower(), e.schema:lower()
+        columns_by_table[tbl] = columns_by_table[tbl] or {}
+        local owners = columns_by_table[tbl]
+        owners[owner] = owners[owner] or {}
+        table.insert(owners[owner], items[#items])
+      end
     end
   end
 
@@ -362,6 +519,7 @@ local function populate_from_disk(c)
   end
 
   c.structure_items = items
+  c.columns_by_table = columns_by_table
   c.disk_loaded = true
 end
 

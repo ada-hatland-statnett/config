@@ -3,3 +3,8 @@
 !.gitignore
 !skills
 !skills/**
+!plugins/
+!plugins/task-router/
+!plugins/task-router/index.ts
+!tests/
+!tests/task-router.sh

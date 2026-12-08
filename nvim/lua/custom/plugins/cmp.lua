@@ -44,7 +44,11 @@ return {
       sources = {
         default = { 'lsp', 'path', 'snippets' },
         per_filetype = {
-          sql = { 'dbee', 'path', 'snippets', 'buffer' },
+          sql = function()
+            local prefix = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
+            if prefix:match('%.[%w_$#"]*$') then return { 'dbee' } end
+            return { 'dbee', 'path', 'snippets', 'buffer' }
+          end,
         },
         providers = {
           dbee = {

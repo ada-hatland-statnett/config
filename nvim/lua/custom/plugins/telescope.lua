@@ -57,7 +57,18 @@ return {
           buffer_previewer_maker = buffer_previewer_maker,
         },
         extensions = {
-          ['ui-select'] = { require('telescope.themes').get_dropdown() },
+          ['ui-select'] = { require('telescope.themes').get_dropdown {
+            on_complete = {
+              function(picker)
+                if picker.prompt_title ~= 'Select table or view to preview' then return end
+                vim.keymap.set('n', 'yy', function()
+                  local entry = picker:get_selection()
+                  local object = entry and entry.value.text
+                  if type(object) == 'table' then vim.fn.setreg('+', object.schema .. '.' .. object.name) end
+                end, { buffer = picker.prompt_bufnr, desc = 'Copy highlighted table or view name' })
+              end,
+            },
+          } },
           defaults = {
             vimgrep_arguments = {
               '--hidden',

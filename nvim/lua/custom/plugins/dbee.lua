@@ -9,7 +9,7 @@ return {
       -- Connections are shared with sqls (see custom/db-connections.lua).
       require('dbee').setup {
         -- dbee reuses these buffers when its layout is reopened.
-        result = { buffer_options = { bufhidden = 'hide' } },
+        result = { buffer_options = { bufhidden = 'hide' }, page_size = vim.g.dbee_query_page_size or 200 },
         drawer = { buffer_options = { bufhidden = 'hide' } },
         call_log = { buffer_options = { bufhidden = 'hide' } },
         sources = {
@@ -17,12 +17,22 @@ return {
         },
       }
 
+      vim.api.nvim_create_user_command('DbeeRunFull', function()
+        local runner = require 'custom.dbee-runner'
+        if vim.bo.filetype == 'sql' then return runner.run_buffer(true) end
+        runner.run_full_result()
+      end, { desc = 'Run SQL buffer or displayed paged query without a row limit' })
+
       vim.api.nvim_create_autocmd('FileType', {
         pattern = 'dbee',
         callback = function(ev)
           local opts = { buffer = ev.buf, desc = 'Close database layout' }
-          vim.keymap.set('n', '<leader>d', require('dbee').close, opts)
-          vim.keymap.set('n', 'M', require('dbee').close, opts)
+          local function close()
+            require('custom.dbee-runner').cancel()
+            require('dbee').close()
+          end
+          vim.keymap.set('n', '<leader>d', close, opts)
+          vim.keymap.set('n', 'M', close, opts)
         end,
       })
 
@@ -66,19 +76,23 @@ return {
             vim.keymap.set(
               'n',
               '<leader>m',
-              function() preview().load_next() end,
+              function()
+                if not require('custom.dbee-runner').change_page(1) then preview().load_next() end
+              end,
               {
                 buffer = ev.buf,
-                desc = 'Load next 50 rows',
+                desc = 'Load next query or preview page',
               }
             )
             vim.keymap.set(
               'n',
               '<leader>M',
-              function() preview().load_prev() end,
+              function()
+                if not require('custom.dbee-runner').change_page(-1) then preview().load_prev() end
+              end,
               {
                 buffer = ev.buf,
-                desc = 'Load previous 50 rows',
+                desc = 'Load previous query or preview page',
               }
             )
             -- keep the column header pinned while scrolling
@@ -146,6 +160,12 @@ return {
         '<leader>l',
         function() require('custom.dbee-preview').find_column(false) end,
         desc = 'Find column (cached)',
+      },
+      {
+        '<leader>J',
+        function() require('custom.dbee-preview').find_tables_by_columns() end,
+        desc = 'Find tables and views containing all given columns',
+        ft = 'sql',
       },
       {
         '<leader>L',

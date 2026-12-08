@@ -31,7 +31,6 @@ local function build_query()
   local p = last_preview
   local query = 'SELECT * FROM ' .. p.schema .. '.' .. p.table
   if p.where and p.where ~= '' then query = query .. ' WHERE ' .. p.where end
-  query = query .. ' ORDER BY 1'
   query = query .. ' OFFSET ' .. p.offset .. ' ROWS FETCH NEXT ' .. PAGE .. ' ROWS ONLY'
   return query
 end
@@ -52,9 +51,7 @@ local function run_current()
   local ui = require 'dbee.api.ui'
   local call = core.connection_execute(conn.id, query)
   ui.result_set_call(call)
-  if call and not (p.where and p.where ~= '') and p.offset == 0 then
-    session_calls[preview_key(p.schema, p.table)] = call.id
-  end
+  if call and not (p.where and p.where ~= '') and p.offset == 0 then session_calls[preview_key(p.schema, p.table)] = call.id end
   local dbee = require 'dbee'
   if not dbee.is_open() then dbee.open() end
 end
@@ -155,8 +152,21 @@ function M.preview_under_cursor()
   start_preview(schema, word)
 end
 
-local function object_label(schema, name, object_type)
-  return string.format('%s.%s [%s]', schema, name, (object_type or 'type unknown'):gsub('_', ' '))
+local function object_label(schema, name, object_type) return string.format('%s.%s [%s]', schema, name, (object_type or 'type unknown'):gsub('_', ' ')) end
+
+local function pick_object(objects, edit_filters)
+  local edit = 'Edit column filters'
+  if edit_filters then objects = vim.list_extend({ edit }, objects) end
+  vim.ui.select(objects, {
+    prompt = 'Select table or view to preview:',
+    format_item = function(e)
+      if e == edit then return edit end
+      return object_label(e.schema, e.name, e.type)
+    end,
+  }, function(choice)
+    if choice == edit then return edit_filters() end
+    if choice then start_preview(choice.schema, choice.name) end
+  end)
 end
 
 --- Pick a table or view from the full list and preview it.
@@ -169,12 +179,60 @@ function M.preview_pick(force)
     vim.notify('No tables or views found. Is dbee connected?', vim.log.levels.WARN)
     return
   end
-  vim.ui.select(tables, {
-    prompt = 'Select table or view to preview:',
-    format_item = function(e) return object_label(e.schema, e.name, e.type) end,
-  }, function(choice)
-    if choice then start_preview(choice.schema, choice.name) end
+  pick_object(tables)
+end
+
+function M.find_tables_by_columns()
+  local objects = {}
+  for _, e in ipairs(require('custom.blink-dbee').list_all_columns(false)) do
+    local key = e.schema .. '\0' .. e.table
+    objects[key] = objects[key] or { schema = e.schema, name = e.table, type = e.type, columns = {} }
+    objects[key].columns[e.column:lower()] = e.column
+  end
+  if not next(objects) then
+    vim.notify('No columns found. Use <leader>L to refresh the column index.', vim.log.levels.WARN)
+    return
+  end
+
+  local all_objects = vim.tbl_values(objects)
+  table.sort(all_objects, function(a, b)
+    if a.schema == b.schema then return a.name < b.name end
+    return a.schema < b.schema
   end)
+  local selected = {}
+  local show_matches = {}
+  local function pick_column()
+    local matches = vim.tbl_filter(function(object)
+      for key in pairs(selected) do
+        if not object.columns[key] then return false end
+      end
+      return true
+    end, all_objects)
+    local available = {}
+    for _, object in ipairs(matches) do
+      for key, name in pairs(object.columns) do
+        available[key] = name
+      end
+    end
+    local choices = vim.tbl_values(available)
+    table.sort(choices)
+    if next(selected) then table.insert(choices, 1, show_matches) end
+    vim.ui.select(choices, {
+      prompt = 'Add or remove a required column:',
+      format_item = function(item)
+        if item == show_matches then return ('Show matching tables and views (%d)'):format(#matches) end
+        if selected[item:lower()] then return item .. ' [remove]' end
+        return item
+      end,
+    }, function(choice)
+      if not choice then return end
+      if choice == show_matches then return pick_object(matches, pick_column) end
+      local key = choice:lower()
+      selected[key] = not selected[key] or nil
+      pick_column()
+    end)
+  end
+  pick_column()
 end
 
 --- Fuzzy-find a column across all tables; selecting one previews its table.
@@ -267,7 +325,7 @@ function M.filter_column()
     return
   end
 
-  vim.ui.input({ prompt = 'Filter ' .. col .. " LIKE (e.g. 123%): " }, function(value)
+  vim.ui.input({ prompt = 'Filter ' .. col .. ' LIKE (e.g. 123%): ' }, function(value)
     if not value or value == '' then return end
     -- escape single quotes for SQL
     local escaped = value:gsub("'", "''")
