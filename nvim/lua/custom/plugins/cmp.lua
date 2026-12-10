@@ -46,14 +46,16 @@ return {
         per_filetype = {
           sql = function()
             local prefix = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
-            if prefix:match('%.[%w_$#"]*$') then return { 'dbee' } end
-            return { 'dbee', 'path', 'snippets', 'buffer' }
+            if prefix:match('%.[%w_$#"]*$') then return { 'dadbod' } end
+            return { 'dadbod', 'path', 'snippets', 'buffer' }
           end,
+          plsql = { 'dadbod', 'path', 'snippets', 'buffer' },
         },
         providers = {
-          dbee = {
-            name = 'Dbee',
-            module = 'custom.blink-dbee',
+          dadbod = {
+            name = 'Dadbod',
+            module = 'vim_dadbod_completion.blink',
+            transform_items = function(ctx, items) return require('custom.dadbod-preview').complete(ctx, items) end,
           },
         },
         -- Global de-duplication across ALL sources. blink runs this per source,
@@ -61,7 +63,7 @@ return {
         -- labels coming from different sources (or repeated within one source)
         -- only ever show once. Higher-priority sources win a contested label.
         transform_items = (function()
-          local priority = { lsp = 5, dbee = 4, snippets = 3, path = 2, buffer = 1 }
+          local priority = { lsp = 5, dadbod = 4, snippets = 3, path = 2, buffer = 1 }
           local dedup = { id = nil, owner = {} }
           return function(ctx, items)
             if dedup.id ~= ctx.id then dedup = { id = ctx.id, owner = {} } end

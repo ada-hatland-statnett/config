@@ -110,12 +110,10 @@ return {
           local buf = event.buf
           vim.keymap.set('n', 'grr', builtin.lsp_references, { buffer = buf, desc = '[G]oto [R]eferences' })
           vim.keymap.set('n', 'gri', builtin.lsp_implementations, { buffer = buf, desc = '[G]oto [I]mplementation' })
-          -- `grd` is owned by the dbee table preview in SQL buffers, which maps
-          -- it buffer-locally on FileType. LspAttach fires afterwards, so just
-          -- leave that mapping alone here (deleting it would remove dbee's).
+          -- SQL buffers use grd to preview a table.
           if vim.api.nvim_buf_get_name(buf):match('/%.teamcity/settings%.kts$') then
             require('custom.kotlin-imports').attach(buf, builtin.lsp_definitions)
-          elseif vim.bo[buf].filetype ~= 'sql' then
+          elseif vim.bo[buf].filetype ~= 'sql' and vim.bo[buf].filetype ~= 'plsql' then
             vim.keymap.set('n', 'grd', builtin.lsp_definitions, { buffer = buf, desc = '[G]oto [D]efinition' })
           end
           vim.keymap.set('n', 'gO', builtin.lsp_document_symbols, { buffer = buf, desc = 'Open Document Symbols' })

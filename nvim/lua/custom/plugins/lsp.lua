@@ -59,7 +59,7 @@ return {
           },
         },
         sqls = {
-          -- Same connections as nvim-dbee (custom/db-connections.lua).
+          -- Same connections as Dadbod.
           settings = { sqls = { connections = require('custom.db-connections').sqls() } },
         },
       }

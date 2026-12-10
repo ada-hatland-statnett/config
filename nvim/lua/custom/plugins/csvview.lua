@@ -50,7 +50,7 @@ return {
             return
           end
 
-          vim.cmd 'CsvViewEnable'
+          if vim.b[bufnr].dadbod_result then vim.cmd 'CsvViewEnable delimiter=, header_lnum=1' else vim.cmd 'CsvViewEnable' end
         end,
       })
     end,
