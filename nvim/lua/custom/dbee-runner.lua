@@ -119,6 +119,7 @@ end
 -- A single persistent listener is registered once (dbee has no unregister API).
 local active = nil
 local displayed_page
+local result_source_buf
 
 -- The SQL grammar doesn't parse Oracle's FETCH FIRST. Peel off only a plain
 -- trailing row count; the base SELECT still has to parse in full below.
@@ -275,6 +276,10 @@ function dispatch(call)
     finish_fail(stmt, call.error or call.state or 'unknown error')
   elseif TERM_OK[call.state] then
     a.handled = true
+    if a.idx == #a.statements and vim.api.nvim_buf_is_valid(a.source_buf) then
+      result_source_buf = a.source_buf
+      vim.b[a.source_buf].dbee_result_id = call.id
+    end
     a.use_fetch_clause = false
     a.idx = a.idx + 1
     vim.schedule(function() exec_current(a) end)
@@ -311,6 +316,7 @@ local function run_statements(statements, options)
   M.cancel()
   displayed_page = nil
   local source_buf = options.source_buf or vim.api.nvim_get_current_buf()
+  if vim.api.nvim_buf_is_valid(source_buf) then vim.b[source_buf].dbee_result_id = nil end
   local opened_layout = not dbee.is_open()
   if opened_layout then dbee.open() end
   local result_win = vim.fn.bufwinid('dbee-result')
@@ -370,6 +376,33 @@ function M.run_full_result()
   else
     vim.notify('No paged query selected', vim.log.levels.WARN)
   end
+end
+
+function M.write_csv()
+  local buf = vim.api.nvim_get_current_buf()
+  local from_result = vim.bo[buf].filetype == 'dbee'
+  if from_result then buf = result_source_buf end
+  local id = buf and vim.api.nvim_buf_is_valid(buf) and vim.b[buf].dbee_result_id
+  if from_result and id then
+    local shown = require('dbee.api.ui').result_get_call()
+    if not shown or shown.id ~= id then id = nil end
+  end
+  if not id then return vim.notify('No completed query result to export', vim.log.levels.WARN) end
+  local query = vim.api.nvim_buf_get_name(buf)
+  if query == '' then return vim.notify('Give the query buffer a filename before exporting', vim.log.levels.WARN) end
+
+  local path = vim.fn.fnamemodify(query, ':r') .. '.csv'
+  if path == query then return vim.notify('Export would overwrite the query file', vim.log.levels.WARN) end
+  local fd, temp = vim.uv.fs_mkstemp(path .. '.XXXXXX')
+  if not fd then return vim.notify(tostring(temp), vim.log.levels.ERROR) end
+  vim.uv.fs_close(fd)
+  local ok, err = pcall(require('dbee.api.core').call_store_result, id, 'csv', 'file', { from = 0, to = -1, extra_arg = temp })
+  if ok then ok, err = vim.uv.fs_rename(temp, path) end
+  if not ok then
+    vim.uv.fs_unlink(temp)
+    return vim.notify('CSV export failed: ' .. tostring(err), vim.log.levels.ERROR)
+  end
+  vim.notify('Wrote ' .. path)
 end
 
 --- Run the entire buffer, stopping at the first error.

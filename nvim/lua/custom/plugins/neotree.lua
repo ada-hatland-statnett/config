@@ -1,4 +1,24 @@
 -- neo-tree config
+local function copy_windows_files(state, nodes)
+  local paths = {}
+  for _, node in ipairs(nodes) do
+    if node.path and state.clipboard[node.id] and state.clipboard[node.id].action == 'copy' then
+      local result = vim.system({ 'wslpath', '-w', node.path }):wait()
+      if result.code ~= 0 then return vim.notify(result.stderr, vim.log.levels.ERROR) end
+      table.insert(paths, (result.stdout:gsub('\n$', '')))
+    end
+  end
+  if #paths == 0 then return end
+
+  local result = vim.system({
+    '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
+    '-NoProfile', '-NonInteractive', '-STA', '-Command',
+    [[$ErrorActionPreference = 'Stop'; [Console]::InputEncoding = [Text.Encoding]::UTF8;]]
+      .. [[ Set-Clipboard -LiteralPath (ConvertFrom-Json ([Console]::In.ReadToEnd()))]],
+  }, { stdin = vim.json.encode(paths) }):wait()
+  if result.code ~= 0 then vim.notify(result.stderr, vim.log.levels.ERROR) end
+end
+
 return {
   {
     'nvim-neo-tree/neo-tree.nvim',
@@ -20,6 +40,17 @@ return {
       -- open in a separate split alongside the terminal window.
       open_files_do_not_replace_types = { 'Trouble', 'qf', 'Outline' },
       filesystem = {
+        commands = {
+          copy_windows_files = function(state)
+            local node = state.tree:get_node()
+            state.commands.copy_to_clipboard(state)
+            copy_windows_files(state, { node })
+          end,
+          copy_windows_files_visual = function(state, nodes)
+            state.commands.copy_to_clipboard_visual(state, nodes)
+            copy_windows_files(state, nodes)
+          end,
+        },
         follow_current_file = { enabled = true },
         filtered_items = { hide_gitignored = false },
         window = {
@@ -27,6 +58,7 @@ return {
           mappings = {
             ['<cr>'] = 'open',
             ['o'] = 'open',
+            ['y'] = vim.fn.has 'wsl' == 1 and 'copy_windows_files' or 'copy_to_clipboard',
             ['l'] = 'open',
             ['s'] = 'open_split',
             ['v'] = 'open_vsplit',

@@ -63,6 +63,8 @@ return {
         callback = function(ev)
           local name = vim.api.nvim_buf_get_name(ev.buf)
           if name:match 'dbee%-result' then
+            vim.keymap.set('n', '<leader>w', function() require('custom.dbee-runner').write_csv() end,
+              { buffer = ev.buf, desc = 'Write query result to CSV' })
             local preview = function() return require 'custom.dbee-preview' end
             vim.keymap.set(
               'n',
@@ -133,6 +135,12 @@ return {
         function() require('custom.dbee-runner').run_selection() end,
         mode = 'x',
         desc = 'Execute selected SQL',
+        ft = 'sql',
+      },
+      {
+        '<leader>w',
+        function() require('custom.dbee-runner').write_csv() end,
+        desc = 'Write query result to CSV',
         ft = 'sql',
       },
       {
