@@ -32,7 +32,9 @@ local function statements(text, first_line)
     if body then
       local raw = text:sub(start, stop)
       local _, lines = text:sub(1, body - 1):gsub('\n', '')
-      out[#out + 1] = { sql = vim.trim(raw), line = first_line + lines, block = block }
+      local keyword = text:match('^(%a+)', body)
+      keyword = keyword and keyword:lower()
+      out[#out + 1] = { sql = vim.trim(raw), line = first_line + lines, block = block, query = keyword == 'select' or keyword == 'with' }
     end
     body, block = nil, false
   end
@@ -152,14 +154,42 @@ function M.show(result)
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
 end
 
+-- SQL*Plus suppresses even the CSV header for an empty SELECT. Describe its
+-- projection without executing it again; aliases and SELECT * stay accurate.
+local function describe_query(url, sql, callback)
+  local script = { 'set serveroutput on size unlimited', 'declare', '  c integer := dbms_sql.open_cursor;',
+    '  sql_lines dbms_sql.varchar2a;', '  cols dbms_sql.desc_tab3;', '  n integer;', 'begin' }
+  local lines = vim.split(sql, '\n', { plain = true })
+  for i, line in ipairs(lines) do
+    script[#script + 1] = ("sql_lines(%d) := '%s';"):format(i, line:gsub("'", "''"))
+  end
+  script[#script + 1] = [[
+    dbms_sql.parse(c, sql_lines, sql_lines.first, sql_lines.last, true, dbms_sql.native);
+    dbms_sql.describe_columns3(c, n, cols);
+    dbms_sql.close_cursor(c);
+    for i in 1..n loop
+      dbms_output.put_line('DADBOD_COL:' || cols(i).col_name);
+    end loop;
+  end;
+/]]
+  return M.query(url, table.concat(script, '\n'), callback)
+end
+
 local function execute(batch, result)
   M.cancel()
   shown, by_source[result.source] = nil, nil
   window()
-  display { 'Running query…' }
   local token = {}
   active = token
-  local marker = ('DADBOD_STMT_%.0f_'):format(vim.uv.hrtime())
+  local started = vim.uv.hrtime()
+  local status = 'Running query'
+  local function update_timer()
+    if active ~= token then return end
+    local elapsed = (vim.uv.hrtime() - started) / 1e9
+    display { ('%s… (%.2fs)'):format(status, elapsed) }
+    vim.defer_fn(update_timer, 10)
+  end
+  local marker = ('DADBOD_STMT_%.0f_'):format(started)
   local script = { 'set markup csv on quote on', 'set long 2000000000', 'set heading on' }
   for i, stmt in ipairs(batch) do
     local sql = stmt.sql
@@ -172,35 +202,77 @@ local function execute(batch, result)
     script[#script + 1] = 'prompt ' .. marker .. i
     script[#script + 1] = sql .. (stmt.block and '\n/' or '\n;')
   end
+  local function fail(line, message)
+    active = nil
+    local summary = ('Query error at line %d: %s'):format(line, message)
+    display(vim.split(summary, '\n', { plain = true }))
+    local win = vim.fn.bufwinid(result.source)
+    if win ~= -1 then
+      vim.api.nvim_set_current_win(win)
+      pcall(vim.api.nvim_win_set_cursor, win, { line, 0 })
+    end
+    vim.notify(summary, vim.log.levels.ERROR)
+  end
   token.job = M.query(result.url, table.concat(script, '\n'), function(out)
     if active ~= token then return end
-    active = nil
-    local current, lines = 1, {}
+    local current, lines = 0, {}
+    local client_error, error_line
     for _, line in ipairs(vim.split(out.stdout or '', '\n', { plain = true })) do
       local index = line:match('^' .. marker .. '(%d+)$')
       if index then current, lines = assert(tonumber(index)), {} else lines[#lines + 1] = line end
-    end
-    while lines[1] == '' do table.remove(lines, 1) end
-    while lines[#lines] == '' do table.remove(lines) end
-    if out.code ~= 0 or ('\n' .. table.concat(lines, '\n')):match('\nSP2%-%d+:') then
-      local message = vim.trim(table.concat(lines, '\n') .. '\n' .. (out.stderr or ''))
-      display(lines)
-      local win = vim.fn.bufwinid(result.source)
-      if win ~= -1 then
-        vim.api.nvim_set_current_win(win)
-        pcall(vim.api.nvim_win_set_cursor, win, { batch[current].line, 0 })
+      if not client_error and line:match('^SP2%-%d+:') then
+        client_error, error_line = line, batch[math.max(current, 1)].line
       end
-      return vim.notify(('Query error at line %d: %s'):format(batch[current].line, message), vim.log.levels.ERROR)
     end
-    result.lines = lines
-    M.show(result)
-    if result.remember then result.remember(result) end
-    if #batch > 1 or #lines == 0 then vim.notify(('Executed %d statement(s)'):format(#batch)) end
+    while lines[1] and not lines[1]:find('%S') do table.remove(lines, 1) end
+    while lines[#lines] and not lines[#lines]:find('%S') do table.remove(lines) end
+    local stmt = batch[math.max(current, 1)]
+    if client_error then return fail(error_line, client_error) end
+    local stderr = vim.trim(out.stderr or '')
+    if out.code ~= 0 or (out.signal or 0) ~= 0 or current ~= #batch or (#lines == 0 and stderr ~= '') then
+      local message = vim.trim(table.concat(lines, '\n') .. '\n' .. (out.stderr or ''))
+      if message == '' then message = ('SQL*Plus exited without a result (exit code %s, signal %s)'):format(out.code, out.signal or 0) end
+      return fail(stmt.line, message)
+    end
+    if stderr ~= '' then vim.notify(stderr, vim.log.levels.WARN) end
+    local function report_time(note)
+      local elapsed = (vim.uv.hrtime() - started) / 1e9
+      vim.notify(('Query executed in %.2f seconds'):format(elapsed) .. (note or ''))
+    end
+    local function finish(rows, note)
+      active = nil
+      result.lines = rows
+      M.show(result)
+      if result.remember then result.remember(result) end
+      report_time(note)
+    end
+    if #lines > 0 then
+      finish(lines)
+    elseif stmt.query then
+      status = 'No rows returned. Reading column headers'
+      display { status .. '…' }
+      token.job = describe_query(result.url, stmt.sql, function(meta)
+        if active ~= token then return end
+        local names = {}
+        for name in ('\n' .. (meta.stdout or '')):gmatch('\nDADBOD_COL:([^\r\n]+)') do
+          names[#names + 1] = '"' .. name:gsub('"', '""') .. '"'
+        end
+        if meta.code ~= 0 or #names == 0 then
+          return fail(stmt.line, 'No rows returned; could not read column headers. ' .. vim.trim((meta.stdout or '') .. '\n' .. (meta.stderr or '')))
+        end
+        finish({ table.concat(names, ',') }, '\nNo rows returned')
+      end)
+    else
+      active = nil
+      display { 'Statement completed; no result set.' }
+      report_time()
+    end
   end)
+  update_timer()
 end
 
 function M.sample(result)
-  execute({ { sql = result.base, line = 1 } }, result)
+  execute({ { sql = result.base, line = 1, query = true } }, result)
 end
 
 function M.page(direction)
@@ -222,7 +294,7 @@ function M.run(selected, full)
   local last = batch[#batch]
   local result = { url = M.connection(), source = vim.api.nvim_get_current_buf(), statement = last, offset = 0 }
   if not full then
-    local size = vim.g.dadbod_query_page_size or vim.g.dbee_query_page_size or 200
+    local size = vim.g.dadbod_query_page_size or vim.g.dbee_query_page_size or 50
     if type(size) ~= 'number' or size < 1 or size ~= math.floor(size) then
       return vim.notify('Query page size must be a positive integer', vim.log.levels.ERROR)
     end
@@ -239,7 +311,7 @@ function M.full()
   if vim.bo.filetype == 'sql' or vim.bo.filetype == 'plsql' then return M.run(false, true) end
   if vim.api.nvim_get_current_buf() ~= result_buf then return vim.notify('Open a query buffer or its result first') end
   if not shown or not shown.size then return vim.notify('No paged query selected') end
-  local stmt = shown.statement or { sql = shown.base, line = 1 }
+  local stmt = shown.statement or { sql = shown.base, line = 1, query = true }
   execute({ stmt }, { url = shown.url, source = shown.source, statement = stmt })
 end
 

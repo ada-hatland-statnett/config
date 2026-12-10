@@ -97,7 +97,7 @@ end
 local function preview(row, url, source, where)
   local object = quote(row[1]) .. '.' .. quote(row[2])
   local key = url .. '\n' .. object
-  local result = { url = url, source = source, offset = 0, size = 10, base = 'SELECT * FROM ' .. object }
+  local result = { url = url, source = source, offset = 0, size = 50, base = 'SELECT * FROM ' .. object }
   result.filter = function()
     local col = current_column()
     if not col or col == '' then return vim.notify('Place the cursor on a column') end
